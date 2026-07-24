@@ -1,0 +1,20 @@
+# Per-instance persistent data (config, sessions, memories, logs, secrets)
+/data/
+
+# Repo checkouts the Claude Code skill operates on (bind-mounted to /projects)
+/projects/
+
+# Runtime config / secrets — keep only the *.example templates
+instances/*.runtime.env
+
+# Defense in depth: never commit a Hermes secrets file (/opt/data/.env),
+# wherever HERMES_DATA_DIR is repointed. Matches files literally named ".env"
+# only, so orchestration files like instances/default.env stay tracked.
+**/.env
+
+# Local overrides
+docker-compose.override.yml
+*.local
+
+
+.idea

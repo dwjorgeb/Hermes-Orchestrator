@@ -1,0 +1,149 @@
+# Hermes Agent — one parameterized service used for every instance.
+#
+# Each *instance* runs as its own isolated Docker Compose project
+# (hermes-<name>) fed by its own env file (instances/<name>.env). The
+# ./hermesctl helper wires this together; see README.md. You can also drive it
+# by hand, e.g.:
+#
+#   INSTANCE=default HERMES_UID=$(id -u) HERMES_GID=$(id -g) docker compose \
+#     -p hermes-default --env-file instances/default.env up -d
+#
+# (hermesctl sets HERMES_UID/HERMES_GID for you; pass them by hand as above so
+# bind-mounted data is owned by your host user instead of the 10000 fallback.)
+#
+# Variables ending in _PORT, _LIMIT, BIND_HOST, etc. come from the instance's
+# .env (interpolation only). Container runtime config + secrets (API keys,
+# dashboard auth, API server) live in instances/<name>.runtime.env (auto-created
+# empty by hermesctl) — see instances/default.runtime.env.example.
+
+name: hermes-${INSTANCE:-default}
+
+services:
+  hermes:
+    image: ${HERMES_IMAGE:-nousresearch/hermes-agent:latest}
+    container_name: hermes-${INSTANCE:-default}
+    restart: ${RESTART_POLICY:-unless-stopped}
+    command: gateway run
+    # No `init: true` — the image runs s6-overlay as PID 1 (its own init: signal
+    # forwarding + zombie reaping). Docker's init (tini) would take PID 1 and
+    # s6-overlay-suexec aborts with "can only run as pid 1".
+    stop_grace_period: 30s
+
+    ports:
+      # host -> container. Host ports come from the instance env file so
+      # multiple instances never collide. BIND_HOST defaults to localhost;
+      # set it to 0.0.0.0 only after you have secured the endpoints.
+      - "${BIND_HOST:-127.0.0.1}:${GATEWAY_PORT:-8642}:8642"     # OpenAI-compatible API (opt-in via runtime.env)
+      - "${BIND_HOST:-127.0.0.1}:${DASHBOARD_PORT:-9119}:9119"   # Dashboard web UI (when enabled)
+
+    volumes:
+      # config, sessions, memories, skills, logs, per-profile HOME, cron, hooks
+      - "${HERMES_DATA_DIR:-./data/${INSTANCE:-default}}:/opt/data"
+      # Project checkouts for the Claude Code skill (see README "Claude Code").
+      # Shared across instances by default so several Hermes agents can see
+      # the same repos; Hermes runs claude with workdir=/projects/<repo>.
+      - "${PROJECTS_DIR:-./projects}:/projects"
+
+    # Optional per-instance runtime config + secrets. hermesctl pre-creates an
+    # empty instances/<name>.runtime.env, so this plain-string entry resolves
+    # on any Compose v2 (the `required: false` long syntax needed v2.24+). An
+    # empty/absent-of-keys file injects nothing, leaving keys in /opt/data/.env
+    # in effect. Driving compose by hand? `touch` the file first if it's
+    # missing, or add `path:`/`required: false` back on Compose >= 2.24.
+    env_file:
+      - "./instances/${INSTANCE:-default}.runtime.env"
+
+    environment:
+      # Run as / chown bind-mounted data to this host user so files written by
+      # the container stay editable on the host. hermesctl sets these to your
+      # host uid:gid automatically.
+      HERMES_UID: "${HERMES_UID:-10000}"
+      HERMES_GID: "${HERMES_GID:-10000}"
+      # Pin the config dir. The s6 'gateway run' service is launched via
+      # s6-setuidgid, which does NOT export HOME, so Python's expanduser("~")
+      # resolves wrong and the supervised gateway reads config.yaml/.env from a
+      # different place than `hermes setup` writes them — it silently ignores
+      # /opt/data/.env edits (NousResearch/hermes-agent#33913). Setting HOME +
+      # HERMES_HOME makes setup and the gateway agree, so file-config edits +
+      # `/restart` (over Telegram) apply without recreating the container.
+      # NOTE: Hermes' terminal spawns subprocesses with HOME=/opt/data/home
+      # (terminal.home_mode=auto), which would split XDG state
+      # (.config/.local/.ssh/.gitconfig) into two divergent HOMEs — hermesctl
+      # merges those paths back into /opt/data and symlinks them (see
+      # merge_home_dirs in hermesctl), so there is ONE effective home.
+      HOME: "/opt/data"
+      HERMES_HOME: "/opt/data"
+
+    # Shared memory for headless browser automation (Hermes browser tools).
+    shm_size: "${SHM_SIZE:-1g}"
+
+    # Healthcheck (disabled by default): container port 8642 only has a
+    # listener once the OpenAI-compatible API server is enabled
+    # (API_SERVER_ENABLED=true + API_SERVER_KEY in <name>.runtime.env), so on
+    # a default install this probe would mark a perfectly healthy gateway as
+    # permanently "unhealthy". Uncomment once you enable the API server
+    # (requires python3 in the image).
+    # healthcheck:
+    #   test: ["CMD-SHELL", "python3 -c \"import socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(s.connect_ex(('127.0.0.1',8642)))\""]
+    #   interval: 30s
+    #   timeout: 5s
+    #   retries: 3
+    #   start_period: 40s
+
+    deploy:
+      resources:
+        limits:
+          memory: ${MEM_LIMIT:-4G}
+          cpus: "${CPU_LIMIT:-2.0}"
+
+  # gbrain knowledge server — opt-in shared HTTP MCP sidecar, one per instance.
+  # Enable with GBRAIN_ENABLED=1 in instances/<name>.env (hermesctl then adds
+  # `--profile gbrain` to every compose call). ONE long-lived process serves
+  # Hermes, Claude Code, Codex, and OpenCode concurrently over HTTP — unlike
+  # stdio mode, where each client spawns its own gbrain that fights over the
+  # single pglite lock. Reuses the hermes-coding image (it has Bun + gbrain); the entrypoint
+  # override bypasses the image's s6/gateway. NOT published to the host — only
+  # reachable on the compose network, from the hermes container at
+  # http://gbrain:3131/mcp. Wire it (mint token + register the 4 clients) with
+  # `./hermesctl gbrain-setup <name>`.
+  gbrain:
+    profiles: ["gbrain"]
+    image: ${HERMES_IMAGE:-nousresearch/hermes-agent:latest}
+    container_name: hermes-${INSTANCE:-default}-gbrain
+    restart: ${RESTART_POLICY:-unless-stopped}
+    # Run as the host user so the bind-mounted store stays host-owned.
+    user: "${HERMES_UID:-10000}:${HERMES_GID:-10000}"
+    # Bypass the image's s6 entrypoint and run gbrain directly. --bind 0.0.0.0
+    # is REQUIRED: gbrain defaults to 127.0.0.1, unreachable cross-container.
+    # The sh wrapper first clears stale pglite locks left by an unclean
+    # shutdown (.gbrain-lock dirs, postmaster.pid) so a crash can't wedge every
+    # later start with "Timed out waiting for PGLite lock", then execs gbrain
+    # with "$@" (the command below, or the args of `docker compose run gbrain
+    # ...`, e.g. gbrain-setup's mint step). Safe: at container start the old
+    # process is gone, so the lock can only be stale — and exactly one sidecar
+    # serves this store.
+    entrypoint:
+      - sh
+      - -c
+      - 'find /opt/data -type d -name .gbrain-lock -exec rm -rf {} + 2>/dev/null; find /opt/data -name postmaster.pid -delete 2>/dev/null; exec gbrain "$@"'
+      - sh
+    command: ["serve", "--http", "--port", "3131", "--bind", "0.0.0.0"]
+    # Embedding config (OPENROUTER_API_KEY / OPENAI_API_KEY + GBRAIN_EMBEDDING_*)
+    # comes from runtime.env. gbrain runs in its own container, NOT subject to
+    # Hermes' terminal env blocklist — plain keys work here.
+    env_file:
+      - "./instances/${INSTANCE:-default}.runtime.env"
+    volumes:
+      # Mount the store at /opt/data to match the image's baked GBRAIN_HOME
+      # (gbrain uses $GBRAIN_HOME/.gbrain). We deliberately do NOT override
+      # GBRAIN_HOME to /data: `docker compose run` (used to mint the token)
+      # doesn't reliably apply `environment:` on older Compose, which left the
+      # mint step and the serving sidecar disagreeing on the store path. Flat
+      # default (older Compose rejects a nested ${...} with text after it);
+      # hermesctl passes the real per-instance GBRAIN_DATA_DIR.
+      - "${GBRAIN_DATA_DIR:-./data/default/gbrain}:/opt/data"
+    deploy:
+      resources:
+        limits:
+          memory: ${GBRAIN_MEM_LIMIT:-2G}
+          cpus: "${GBRAIN_CPU_LIMIT:-1.5}"

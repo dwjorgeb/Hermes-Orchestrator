@@ -1,0 +1,645 @@
+#!/usr/bin/env bash
+#
+# hermesctl — manage one or many Hermes Agent instances via Docker Compose.
+#
+# Each instance is an isolated Compose project (hermes-<name>) defined by
+# instances/<name>.env, with its own container, ports, and data dir. See
+# README.md for the full guide.
+#
+# Usage: ./hermesctl <command> [instance] [args...]
+#
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+INSTANCES_DIR="instances"
+COMPOSE_FILE="docker-compose.yml"
+# Tag for the derived Hermes + coding-agents image built from ./Dockerfile.
+# pull/upgrade rebuild locally instead of pulling for instances on this tag.
+DERIVED_IMAGE="hermes-coding:latest"
+
+# --- helpers ---------------------------------------------------------------
+
+die()  { printf 'hermesctl: %s\n' "$*" >&2; exit 1; }
+info() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die "docker not found on PATH"
+  docker compose version >/dev/null 2>&1 || die "docker compose (v2+) not available"
+}
+
+env_file_for() { printf '%s/%s.env' "$INSTANCES_DIR" "$1"; }
+
+require_instance() {
+  local name="$1"
+  [ -n "$name" ] || die "missing instance name (try: $0 ls)"
+  [ -f "$(env_file_for "$name")" ] || \
+    die "unknown instance '$name' — no $(env_file_for "$name"). Create it with: $0 new $name"
+}
+
+# List instance names (every instances/*.env that is not a *.runtime.env).
+list_instances() {
+  local f name
+  for f in "$INSTANCES_DIR"/*.env; do
+    [ -e "$f" ] || continue
+    name="$(basename "$f" .env)"
+    case "$name" in *.runtime) continue ;; esac
+    printf '%s\n' "$name"
+  done
+}
+
+# Run docker compose for one instance with the right project + env wiring.
+# An explicit -f disables Compose's automatic merge of
+# docker-compose.override.yml, so when that file exists we pass it ourselves.
+compose() {
+  local name="$1"; shift
+  local ef; ef="$(env_file_for "$name")"
+  local files profiles
+  files=(-f "$COMPOSE_FILE")
+  if [ -f docker-compose.override.yml ]; then
+    files+=(-f docker-compose.override.yml)
+  fi
+  # Activate the gbrain sidecar profile when the instance opts in.
+  profiles=()
+  case "$(read_env_value GBRAIN_ENABLED "$ef")" in
+    1|true|yes|on) profiles=(--profile gbrain) ;;
+  esac
+  # Pass the per-instance gbrain store dir explicitly (the compose default is a
+  # flat fallback that can't carry the instance name).
+  local gdd; gdd="$(read_env_value GBRAIN_DATA_DIR "$ef")"; gdd="${gdd:-./data/$name/gbrain}"
+  HERMES_UID="${HERMES_UID:-$(id -u)}" \
+  HERMES_GID="${HERMES_GID:-$(id -g)}" \
+  INSTANCE="$name" \
+  GBRAIN_DATA_DIR="$gdd" \
+  docker compose -p "hermes-$name" --env-file "$ef" "${files[@]}" ${profiles[@]+"${profiles[@]}"} "$@"
+}
+
+# True when the instance opts into the gbrain sidecar (GBRAIN_ENABLED truthy).
+gbrain_enabled() {
+  case "$(read_env_value GBRAIN_ENABLED "$(env_file_for "$1")")" in
+    1|true|yes|on) return 0 ;; *) return 1 ;;
+  esac
+}
+
+# Read one key's value from an instance env file the way docker compose's
+# dotenv parser does: last definition wins, an optional "export " prefix is
+# accepted, surrounding quotes stripped, a whitespace-preceded inline
+# "# comment" removed, trailing whitespace trimmed. Always exits 0 (missing
+# key -> empty) so it is safe under `set -e` even when called directly.
+read_env_value() {
+  local key="$1" file="$2" val
+  val="$(grep -hsE "^(export[[:space:]]+)?$key=" "$file" 2>/dev/null | tail -1 \
+         | sed -E 's/^export[[:space:]]+//' | cut -d= -f2- || true)"
+  val="${val%%[[:space:]]#*}"                  # strip trailing inline comment
+  while case "$val" in *[[:space:]]) true ;; *) false ;; esac; do
+    val="${val%?}"                             # trim trailing whitespace
+  done
+  case "$val" in
+    \"*\") val="${val#\"}"; val="${val%\"}" ;; # strip "double quotes"
+    \'*\') val="${val#\'}"; val="${val%\'}" ;; # strip 'single quotes'
+  esac
+  printf '%s' "$val"
+}
+
+# Create bind-mount source dirs (data + projects) as the host user *before*
+# compose, so they aren't auto-created root-owned by the Docker daemon.
+# Mirrors compose's value parsing so a quoted/commented value resolves to the
+# same path.
+ensure_data_dir() {
+  local name="$1" dir pdir gdir
+  dir="$(read_env_value HERMES_DATA_DIR "$(env_file_for "$name")")"
+  pdir="$(read_env_value PROJECTS_DIR "$(env_file_for "$name")")"
+  gdir="$(read_env_value GBRAIN_DATA_DIR "$(env_file_for "$name")")"
+  mkdir -p "${dir:-./data/$name}" "${pdir:-./projects}" "${gdir:-./data/$name/gbrain}"
+  # The compose env_file entry is a plain string (portable to Compose < v2.24,
+  # which lacks `required: false`), so the file must exist. Create it empty if
+  # absent — an empty file injects nothing.
+  local rf="$INSTANCES_DIR/$name.runtime.env"
+  [ -f "$rf" ] || : > "$rf"
+
+  merge_home_dirs "$name" "${dir:-./data/$name}"
+}
+
+# Merge the split HOME. The gateway container runs with HOME=/opt/data (see
+# docker-compose.yml — the s6/#33913 workaround), but Hermes' terminal spawns
+# subprocesses (claude, opencode, codex, git, ssh…) with HOME=/opt/data/home
+# (terminal.home_mode=auto). XDG state — ~/.local/share/opencode/auth.json,
+# ~/.config/gh, ~/.ssh, ~/.gitconfig — then splits into two divergent copies
+# and logins "disappear" depending on which HOME a tool ran under. Canonical
+# home: /opt/data. For each shared path: if home/<path> is a real dir/file,
+# merge it into the canonical one (newer wins), then replace it with a
+# relative symlink (resolves the same on host and in-container). Idempotent.
+merge_home_dirs() {
+  local name="$1" data_dir="$2" home rel canon link
+  home="$data_dir/home"
+  mkdir -p "$home"
+  # Directories: union-merge trees, then symlink.
+  for rel in .config .local .ssh; do
+    canon="$data_dir/$rel"; link="$home/$rel"
+    [ -L "$link" ] && continue
+    if [ -d "$link" ]; then
+      mkdir -p "$canon"
+      if command -v rsync >/dev/null 2>&1; then
+        rsync -au "$link"/ "$canon"/       # -u: newer file wins, either side
+      else
+        cp -Rn "$link"/. "$canon"/ 2>/dev/null || true  # canonical wins conflicts
+      fi
+      rm -rf "$link"
+    fi
+    mkdir -p "$canon"
+    ln -sfn "../$rel" "$link"
+  done
+  # Single files: keep the newer of the two at the canonical path.
+  for rel in .gitconfig; do
+    canon="$data_dir/$rel"; link="$home/$rel"
+    [ -L "$link" ] && continue
+    if [ -f "$link" ]; then
+      if [ ! -f "$canon" ] || [ "$link" -nt "$canon" ]; then
+        mv "$link" "$canon"
+      else
+        rm -f "$link"
+      fi
+    fi
+    [ -f "$canon" ] || : > "$canon"
+    ln -sfn "../$rel" "$link"
+  done
+}
+
+# True when the instance runs the locally built derived image, which cannot be
+# pulled from a registry.
+uses_derived_image() {
+  [ "$(read_env_value HERMES_IMAGE "$(env_file_for "$1")")" = "$DERIVED_IMAGE" ]
+}
+
+build_derived_image() {
+  info "Building $DERIVED_IMAGE (Hermes Agent + Claude Code + Codex)…"
+  docker build --pull -t "$DERIVED_IMAGE" "$SCRIPT_DIR"
+}
+
+# First free host port >= base that is not already published by any instance
+# (GATEWAY_PORT or DASHBOARD_PORT) nor in the extra reserved list passed as
+# additional args. Values are parsed with read_env_value so quoted or
+# inline-commented ports in hand-edited files still count as taken.
+next_port() {
+  local base="$1"; shift
+  local used=" $* " name key p
+  while IFS= read -r name; do
+    for key in GATEWAY_PORT DASHBOARD_PORT; do
+      p="$(read_env_value "$key" "$(env_file_for "$name")")"
+      case "$p" in ''|*[!0-9]*) ;; *) used="$used$p " ;; esac
+    done
+  done < <(list_instances)
+  p="$base"
+  while case "$used" in *" $p "*) true ;; *) false ;; esac; do p=$((p + 1)); done
+  echo "$p"
+}
+
+# --- commands --------------------------------------------------------------
+
+cmd_new() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "usage: $0 new <name>"
+  case "$name" in
+    *[!a-z0-9-]*) die "instance name may contain only lowercase letters, digits, or hyphens" ;;
+    -*|*-)        die "instance name must not start or end with a hyphen" ;;
+  esac
+  local ef; ef="$(env_file_for "$name")"
+  [ -e "$ef" ] && die "instance already exists: $ef"
+
+  local gport dport
+  gport="$(next_port 8642)"
+  dport="$(next_port 9119 "$gport")"
+
+  mkdir -p "$INSTANCES_DIR" "data/$name"
+  cat > "$ef" <<EOF
+INSTANCE=$name
+HERMES_IMAGE=nousresearch/hermes-agent:latest
+GATEWAY_PORT=$gport
+DASHBOARD_PORT=$dport
+BIND_HOST=127.0.0.1
+HERMES_DATA_DIR=./data/$name
+MEM_LIMIT=4G
+CPU_LIMIT=2.0
+SHM_SIZE=1g
+RESTART_POLICY=unless-stopped
+EOF
+
+  # Skip for name=default: the redirection would truncate the sed source.
+  if [ "$name" != default ] && [ -f "$INSTANCES_DIR/default.runtime.env.example" ]; then
+    sed "s/\"default\"/\"$name\"/g; s/default\.runtime/$name.runtime/g" \
+      "$INSTANCES_DIR/default.runtime.env.example" > "$INSTANCES_DIR/$name.runtime.env.example"
+  fi
+
+  info "Created $ef  (gateway $gport, dashboard $dport)"
+  echo "Next:  $0 setup $name   then   $0 up $name"
+}
+
+cmd_setup() {
+  require_instance "$1"
+  ensure_data_dir "$1"
+  info "Interactive setup for '$1' (writes config to its data dir)…"
+  compose "$1" run --rm hermes setup
+}
+
+cmd_up() {
+  require_instance "$1"
+  ensure_data_dir "$1"
+  info "Starting '$1'…"
+  compose "$1" up -d
+  compose "$1" ps
+}
+
+cmd_down() {
+  require_instance "$1"
+  info "Stopping '$1'…"
+  compose "$1" down
+}
+
+# Recreate rather than `compose restart`: env_file contents are injected only
+# at container creation, so a plain restart would ignore runtime.env edits.
+cmd_restart() {
+  require_instance "$1"
+  ensure_data_dir "$1"
+  info "Restarting '$1' (recreate, picks up config changes)…"
+  compose "$1" up -d --force-recreate
+}
+
+cmd_logs() {
+  require_instance "${1:-}"; local name="${1:-}"; shift || true
+  # A quoted "${@:---tail=100 -f}" default would expand to a single word and
+  # docker compose would read it as --tail="100 -f"; set two real args.
+  [ "$#" -gt 0 ] || set -- --tail=100 -f
+  compose "$name" logs "$@"
+}
+
+cmd_status() {
+  require_instance "$1"
+  compose "$1" ps
+}
+
+cmd_exec() {
+  require_instance "${1:-}"; local name="${1:-}"; shift || true
+  [ "$#" -gt 0 ] || set -- hermes version
+  compose "$name" exec hermes "$@"
+}
+
+cmd_shell() {
+  require_instance "${1:-}"
+  # Pick bash if the image has it, else sh — in a single exec, so an
+  # interactive session that exits non-zero never spuriously opens a 2nd shell.
+  compose "${1:-}" exec hermes sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'
+}
+
+cmd_build() {
+  build_derived_image
+  echo "Built $DERIVED_IMAGE. Point an instance at it:"
+  echo "  1. set HERMES_IMAGE=$DERIVED_IMAGE in instances/<name>.env"
+  echo "  2. $0 restart <name>"
+}
+
+# One-time wiring of the gbrain HTTP sidecar. Mints a static bearer token (with
+# the gbrain server stopped — `gbrain auth create` needs the pglite lock the
+# running server holds), starts the sidecar, registers Claude Code against the
+# HTTP URL, and prints the Hermes + Codex config to apply. Idempotent: a token
+# saved at <data-dir>/gbrain.token is reused (delete it to rotate). Requires
+# GBRAIN_ENABLED=1 in the instance env and the hermes-coding image (Bun+gbrain).
+cmd_gbrain_setup() {
+  require_instance "${1:-}"; local name="${1:-}"
+  gbrain_enabled "$name" || die "gbrain not enabled for '$name' — set GBRAIN_ENABLED=1 in $(env_file_for "$name"), then $0 up $name."
+  uses_derived_image "$name" || info "warning: '$name' isn't on $DERIVED_IMAGE — gbrain/Bun may be absent (run: $0 build)."
+  ensure_data_dir "$name"
+
+  local data_dir tokfile token url gdd
+  data_dir="$(read_env_value HERMES_DATA_DIR "$(env_file_for "$name")")"; data_dir="${data_dir:-./data/$name}"
+  gdd="$(read_env_value GBRAIN_DATA_DIR "$(env_file_for "$name")")"; gdd="${gdd:-./data/$name/gbrain}"
+  tokfile="$data_dir/gbrain.token"
+  url="http://gbrain:3131/mcp"
+
+  if [ -s "$tokfile" ]; then
+    token="$(cat "$tokfile")"
+    info "Reusing saved gbrain token ($tokfile)."
+  else
+    info "Minting a gbrain bearer token (sidecar stopped for this step — it needs the store lock)…"
+    compose "$name" stop gbrain >/dev/null 2>&1 || true
+    local out_init out_auth
+    # Skip init when a store already exists (e.g. a ported store) — `gbrain init`
+    # re-validates the persisted embedding model+dims against the current
+    # recipe, which can reject a valid older store (e.g. OpenRouter 3072, now
+    # capped at 1536). The existing config.json drives the model/dims at serve.
+    if [ -f "$gdd/.gbrain/config.json" ]; then
+      out_init="(skipped: store already initialized at $gdd/.gbrain)"
+      info "Existing gbrain store found — skipping init (keeps its embedding model + dims)."
+    else
+      out_init="$(compose "$name" run --rm gbrain init --pglite 2>&1)" || true
+    fi
+    out_auth="$(compose "$name" run --rm gbrain auth create hermes 2>&1)" || true
+    token="$(printf '%s\n%s\n' "$out_init" "$out_auth" | grep -oE 'gbrain_[0-9a-f]+' | head -1 || true)"
+    if [ -z "$token" ]; then
+      info "Token minting failed — gbrain output was:"
+      printf '  [init] %s\n  [auth] %s\n' "$out_init" "$out_auth"
+      die "no token minted (see above). Most common cause: no embedding provider configured — set GBRAIN_EMBEDDING_MODEL + the provider key in instances/$name.runtime.env (see README 'gbrain'). Also confirm the image has gbrain: $0 exec $name sh -c 'command -v gbrain'."
+    fi
+    printf '%s\n' "$token" > "$tokfile"; chmod 600 "$tokfile"
+    info "Saved token to $tokfile (reused on re-run; delete to rotate)."
+  fi
+
+  # Clear any stale advisory lock the mint container (or an earlier crash) left
+  # behind — nothing is running here (sidecar stopped, mint exited), so the lock
+  # is dead. Otherwise the sidecar times out: "Timed out waiting for PGLite lock".
+  find "$gdd" -type d -name '.gbrain-lock' -exec rm -rf {} + 2>/dev/null || true
+  find "$gdd" -name 'postmaster.pid' -delete 2>/dev/null || true
+  info "Starting the gbrain sidecar…"
+  compose "$name" up -d gbrain
+
+  info "Registering gbrain with Claude Code (HTTP, user scope)…"
+  compose "$name" exec -u "$(id -u):$(id -g)" hermes sh -c \
+    "claude mcp remove gbrain >/dev/null 2>&1; claude mcp add --transport http --scope user gbrain '$url' --header 'Authorization: Bearer $token'" \
+    || info "warning: 'claude mcp add' failed — register it by hand (see README 'gbrain')."
+
+  # Codex — stdio->HTTP bridge in config.toml (Codex's native HTTP-MCP support
+  # is version-dependent; the mcp-remote bridge works everywhere). Host-side
+  # append; skip if a gbrain block is already there.
+  info "Registering gbrain with Codex (stdio->HTTP bridge)…"
+  mkdir -p "$data_dir/codex"
+  if grep -qs 'mcp_servers.gbrain' "$data_dir/codex/config.toml" 2>/dev/null; then
+    info "Codex config.toml already has gbrain — leaving it as is."
+  else
+    printf '\n[mcp_servers.gbrain]\ncommand = "npx"\nargs = ["-y", "mcp-remote", "%s", "--header", "Authorization: Bearer %s"]\n' \
+      "$url" "$token" >> "$data_dir/codex/config.toml"
+    info "Wrote the gbrain block to $data_dir/codex/config.toml"
+  fi
+
+  # OpenCode — remote MCP in its GLOBAL config. Hermes runs terminal
+  # subprocesses (opencode included) with HOME=/opt/data/home
+  # (terminal.home_mode=auto), so the global config opencode reads is
+  # /opt/data/home/.config/opencode/opencode.json — host path under $data_dir.
+  # Merge with python3 (host); any existing keys are preserved, mcp.gbrain is
+  # (over)written — re-running after a token rotation fixes the header. Note:
+  # a JSONC config with comments is rewritten as plain JSON (comments lost).
+  local oc_cfg="$data_dir/home/.config/opencode/opencode.json"
+  info "Registering gbrain with OpenCode ($oc_cfg)…"
+  if command -v python3 >/dev/null 2>&1; then
+    GB_URL="$url" GB_TOK="$token" OC_CFG="$oc_cfg" python3 - <<'PY' \
+      && info "Wrote mcp.gbrain to $oc_cfg" \
+      || info "warning: OpenCode registration failed — add the mcp.gbrain block by hand (see README 'gbrain')."
+import json, os, pathlib
+p = pathlib.Path(os.environ["OC_CFG"])
+try:
+    c = json.loads(p.read_text())
+except Exception:
+    c = {}
+c.setdefault("mcp", {})["gbrain"] = {
+    "type": "remote",
+    "url": os.environ["GB_URL"],
+    "enabled": True,
+    "headers": {"Authorization": "Bearer " + os.environ["GB_TOK"]},
+}
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_text(json.dumps(c, indent=2) + "\n")
+PY
+  else
+    info "python3 not on the host — add this to $oc_cfg by hand:"
+    printf '  "mcp": { "gbrain": { "type": "remote", "url": "%s", "enabled": true, "headers": { "Authorization": "Bearer %s" } } }\n' "$url" "$token"
+  fi
+
+  echo
+  info "Add to Hermes config — $data_dir/config.yaml — then /reload-mcp (or $0 restart $name):"
+  printf '  mcp_servers:\n    gbrain:\n      url: "%s"\n      headers:\n        Authorization: "Bearer %s"\n' "$url" "$token"
+  echo
+  info "Done. Verify the wiring with: $0 gbrain-health $name"
+}
+
+# Health-check the gbrain sidecar: liveness (/health), auth (/mcp with the token
+# should not 401; without it should), and whether each client is registered.
+# Read-only. Probes run from inside the hermes container (reaches gbrain on the
+# compose network).
+cmd_gbrain_health() {
+  require_instance "${1:-}"; local name="${1:-}"
+  gbrain_enabled "$name" || die "gbrain not enabled for '$name' (set GBRAIN_ENABLED=1)."
+  local data_dir tokfile token body
+  data_dir="$(read_env_value HERMES_DATA_DIR "$(env_file_for "$name")")"; data_dir="${data_dir:-./data/$name}"
+  tokfile="$data_dir/gbrain.token"
+  [ -s "$tokfile" ] || die "no token at $tokfile — run: $0 gbrain-setup $name"
+  token="$(cat "$tokfile")"
+  body='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"hc","version":"0"}}}'
+  info "gbrain health for '$name' (probing http://gbrain:3131 from the hermes container):"
+  compose "$name" exec -u "$(id -u):$(id -g)" -e "GB_TOK=$token" -e "GB_BODY=$body" hermes sh -c '
+    code() { curl -s -o /dev/null -w "%{http_code}" "$@" 2>/dev/null || echo "ERR"; }
+    h=$(code http://gbrain:3131/health)
+    a=$(code -X POST http://gbrain:3131/mcp -H "Authorization: Bearer $GB_TOK" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d "$GB_BODY")
+    n=$(code -X POST http://gbrain:3131/mcp -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d "$GB_BODY")
+    echo "  /health           HTTP $h   $( [ "$h" = 200 ] && echo OK || echo FAIL )"
+    echo "  /mcp + token      HTTP $a   $( [ "$a" != 401 ] && [ "$a" != ERR ] && echo "OK (auth accepted)" || echo "FAIL (token rejected/unreachable)" )"
+    echo "  /mcp no token     HTTP $n   $( [ "$n" = 401 ] && echo "OK (auth enforced)" || echo "unexpected" )"
+    if command -v claude >/dev/null 2>&1; then
+      claude mcp list 2>/dev/null | grep -qi gbrain && echo "  Claude Code       registered" || echo "  Claude Code       NOT registered (run gbrain-setup)"
+    fi
+  ' || info "warning: probe exec failed — is the duo up? ($0 up $name)"
+  if grep -qs gbrain "$data_dir/config.yaml" 2>/dev/null && grep -qs 3131 "$data_dir/config.yaml" 2>/dev/null; then
+    echo "  Hermes            gbrain url in config.yaml"
+  else
+    echo "  Hermes            NOT in config.yaml — add the mcp_servers block + /reload-mcp"
+  fi
+  if grep -qs gbrain "$data_dir/codex/config.toml" 2>/dev/null; then
+    echo "  Codex             gbrain in config.toml"
+  else
+    echo "  Codex             NOT in config.toml — run gbrain-setup"
+  fi
+  if grep -qs '"gbrain"' "$data_dir/home/.config/opencode/opencode.json" 2>/dev/null; then
+    echo "  OpenCode          gbrain in opencode.json"
+  else
+    echo "  OpenCode          NOT registered — run gbrain-setup"
+  fi
+}
+
+# Generate an SSH key for git push and place it where Hermes' git/ssh
+# subprocesses look. In a container Hermes runs git/ssh/gh/claude/codex with
+# HOME={HERMES_HOME}/home = /opt/data/home (terminal.home_mode=auto, default
+# profile) — NOT /opt/data — so the key must live at /opt/data/home/.ssh
+# (host: <data-dir>/home/.ssh; a symlink to <data-dir>/.ssh once
+# merge_home_dirs has run — same file either way). Generates a passphrase-less ed25519 key (needed
+# for non-interactive push), seeds known_hosts, fixes perms/ownership, and
+# prints the public key to register. Optional 2nd arg overrides the git host
+# (default gitlab.com). Host-side only; the instance need not be running.
+cmd_git_key() {
+  require_instance "${1:-}"; local name="${1:-}" host="${2:-gitlab.com}"
+  local data_dir home_dir ssh_dir key
+  data_dir="$(read_env_value HERMES_DATA_DIR "$(env_file_for "$name")")"; data_dir="${data_dir:-./data/$name}"
+  home_dir="$data_dir/home"; ssh_dir="$home_dir/.ssh"; key="$ssh_dir/id_ed25519"
+  mkdir -p "$ssh_dir"
+  if [ -f "$key" ]; then
+    info "Key already exists: $key (delete it to regenerate)."
+  else
+    info "Generating passphrase-less ed25519 key at ${key}..."
+    ssh-keygen -t ed25519 -N "" -C "hermes-$name@$host" -f "$key" >/dev/null
+  fi
+  # Seed the git host's key so non-interactive push doesn't block on a prompt.
+  if ! grep -qs "$host" "$ssh_dir/known_hosts" 2>/dev/null; then
+    info "Adding $host to known_hosts (ssh-keyscan)..."
+    ssh-keyscan "$host" >> "$ssh_dir/known_hosts" 2>/dev/null \
+      || info "warning: ssh-keyscan $host failed (network?) — add it manually later."
+  fi
+  # A default committer identity so the agents' commits have an author.
+  if [ ! -f "$home_dir/.gitconfig" ]; then
+    printf '[user]\n\tname = Hermes (%s)\n\temail = hermes-%s@%s\n' "$name" "$name" "$host" > "$home_dir/.gitconfig"
+    info "Wrote default git identity to $home_dir/.gitconfig (edit as you like)."
+  fi
+  # ssh refuses a key that is group/other-accessible; own it as the container's
+  # runtime uid (= this host user, which hermesctl runs the container as).
+  chmod 700 "$home_dir" "$ssh_dir"; chmod 600 "$key" "$ssh_dir/known_hosts" 2>/dev/null || true
+  chmod 644 "$key.pub" 2>/dev/null || true
+  chown -R "$(id -u):$(id -g)" "$home_dir" 2>/dev/null || true
+  echo
+  info "Add this PUBLIC key to GitLab as a Deploy Key WITH WRITE ACCESS:"
+  info "  repo → Settings → Repository → Deploy keys → check 'Grant write permissions'."
+  info "  (Scoped to one repo + revocable — safer than your personal account key.)"
+  echo; cat "$key.pub"; echo
+  echo "Then, in each repo under /projects, use the SSH remote:"
+  echo "    git remote set-url origin git@$host:<group>/<repo>.git"
+  echo "Test auth from the container (as the gateway's user/HOME):"
+  echo "    $0 exec $name sh -c 'HOME=/opt/data/home ssh -T git@$host'"
+}
+
+cmd_pull() {
+  require_instance "$1"
+  if uses_derived_image "$1"; then
+    info "'$1' uses the locally built $DERIVED_IMAGE — rebuilding instead of pulling…"
+    build_derived_image
+    return
+  fi
+  info "Pulling image for '$1'…"
+  compose "$1" pull
+}
+
+cmd_upgrade() {
+  require_instance "$1"
+  ensure_data_dir "$1"
+  if uses_derived_image "$1"; then
+    info "Upgrading '$1' (rebuild $DERIVED_IMAGE + recreate)…"
+    build_derived_image
+  else
+    info "Upgrading '$1' (pull + recreate)…"
+    compose "$1" pull
+  fi
+  compose "$1" up -d
+}
+
+cmd_rm() {
+  require_instance "$1"
+  info "Removing '$1' (containers + network)…"
+  compose "$1" down
+  rm -f "$(env_file_for "$1")" "$INSTANCES_DIR/$1.runtime.env"
+  # Keep default.runtime.env.example: it is the committed template cmd_new
+  # copies for every new instance.
+  [ "$1" = default ] || rm -f "$INSTANCES_DIR/$1.runtime.env.example"
+  echo "Instance config removed. Data kept in ./data/$1 — delete it manually if you want."
+}
+
+# Run a command across every instance.
+cmd_all() {
+  local sub="${1:-}"; shift || true
+  [ -n "$sub" ] || die "usage: $0 all <up|down|pull|upgrade|restart|status>"
+  case "$sub" in
+    up|down|pull|upgrade|restart|status) ;;
+    *) die "unsupported 'all' subcommand: '$sub' (use up|down|pull|upgrade|restart|status)" ;;
+  esac
+  local any=0 name
+  while IFS= read -r name; do
+    any=1
+    info "[$name] $sub"
+    "cmd_$sub" "$name" || die "'$sub' failed for instance '$name'"
+  done < <(list_instances)
+  [ "$any" = 1 ] || echo "No instances defined. Create one with: $0 new <name>"
+}
+
+cmd_ls() {
+  printf '%-18s %-8s %-6s %-22s %s\n' INSTANCE GATEWAY DASH STATUS DATA-DIR
+  local name gp dp data status
+  while IFS= read -r name; do
+    local ef; ef="$(env_file_for "$name")"
+    gp="$(read_env_value GATEWAY_PORT "$ef")"
+    dp="$(read_env_value DASHBOARD_PORT "$ef")"
+    data="$(read_env_value HERMES_DATA_DIR "$ef")"
+    status="$(docker ps --filter "name=^hermes-$name$" --format '{{.Status}}' 2>/dev/null || true)"
+    printf '%-18s %-8s %-6s %-22s %s\n' \
+      "$name" "${gp:-?}" "${dp:-?}" "${status:-stopped}" "${data:-./data/$name}"
+  done < <(list_instances)
+}
+
+usage() {
+  cat <<EOF
+hermesctl — run one or many Hermes Agent instances with Docker Compose.
+
+Usage: $0 <command> [instance] [args...]
+
+Per-instance commands (instance defaults to nothing; pass a name):
+  new <name>            Scaffold instances/<name>.env with auto-assigned ports
+  setup <name>          Run interactive Hermes setup (first-time config/keys)
+  up <name>             Start the instance (gateway, detached)  [alias: start]
+  down <name>           Stop and remove the instance's containers  [alias: stop]
+  restart <name>        Recreate the instance (picks up env/config changes)
+  upgrade <name>        Pull the latest image and recreate
+  pull <name>           Pull the image only
+  logs <name> [args]    Tail logs (default: --tail=100 -f)
+  status <name>         Show compose ps for the instance  [alias: ps]
+  exec <name> [cmd...]  Exec in the container (default: hermes version)
+                        e.g. $0 exec default hermes profile create coder
+  shell <name>          Open an interactive shell in the container  [alias: sh]
+  rm <name>             Remove instance config + containers (keeps ./data)
+                        [alias: remove]
+
+Image commands:
+  build                 Build the derived $DERIVED_IMAGE image
+                        (Hermes Agent + Claude Code + Codex + gbrain)
+  gbrain-setup <name>   Wire the gbrain HTTP sidecar: mint a token, start it,
+                        register Claude Code, print Hermes/Codex config (run
+                        once, after enabling GBRAIN_ENABLED=1 + up)
+  gbrain-health <name>  Probe the gbrain sidecar (liveness, auth) and show which
+                        clients are registered
+  git-key <name> [host] Generate an SSH key for git push, placed where Hermes'
+                        git subprocesses look (/opt/data/home/.ssh). Prints the
+                        public key to add as a GitLab deploy key. host=gitlab.com
+
+Fleet commands:
+  ls                    List all instances, ports, and status  [alias: list]
+  all <up|down|pull|upgrade|restart|status>
+                        Run a command across every instance
+
+Examples:
+  $0 setup default && $0 up default
+  $0 new research && $0 setup research && $0 up research
+  $0 all up
+  $0 build   # build Hermes + coding-agents image; see README "Coding agents"
+EOF
+}
+
+# --- dispatch --------------------------------------------------------------
+
+main() {
+  local cmd="${1:-}"; shift || true
+  case "$cmd" in
+    new)               cmd_new "${1:-}" ;;
+    setup)             need_docker; cmd_setup "${1:-}" ;;
+    up|start)          need_docker; cmd_up "${1:-}" ;;
+    down|stop)         need_docker; cmd_down "${1:-}" ;;
+    restart)           need_docker; cmd_restart "${1:-}" ;;
+    upgrade)           need_docker; cmd_upgrade "${1:-}" ;;
+    build)             need_docker; cmd_build ;;
+    gbrain-setup|gbrain) need_docker; cmd_gbrain_setup "${1:-}" ;;
+    gbrain-health)     need_docker; cmd_gbrain_health "${1:-}" ;;
+    git-key)           cmd_git_key "$@" ;;
+    pull)              need_docker; cmd_pull "${1:-}" ;;
+    logs)              need_docker; cmd_logs "$@" ;;
+    status|ps)         need_docker; cmd_status "${1:-}" ;;
+    exec)              need_docker; cmd_exec "$@" ;;
+    shell|sh)          need_docker; cmd_shell "${1:-}" ;;
+    rm|remove)         need_docker; cmd_rm "${1:-}" ;;
+    all)               need_docker; cmd_all "$@" ;;
+    ls|list)           need_docker; cmd_ls ;;
+    ""|-h|--help|help) usage ;;
+    *)                 die "unknown command '$cmd' (try: $0 help)" ;;
+  esac
+}
+
+main "$@"

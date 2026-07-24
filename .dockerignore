@@ -1,0 +1,6 @@
+# The Dockerfile installs everything via RUN (no COPY/ADD), so the build needs
+# NO files from the build context. Ignore everything: this keeps the context
+# tiny and, crucially, stops `docker build` from failing while reading
+# unreadable files under data/ — e.g. a root-owned data/<name>/.bash_history
+# left behind by an `./hermesctl exec <name> bash` (root) shell.
+*
